@@ -554,6 +554,10 @@ export default async function backgroundTasksExtension(pi) {
             return;
         // A task whose owner died is still running and still shown; take it over so it stays controllable.
         await registry.adoptSurvivingTasks(nextRegistryCtx);
+        // Tasks the previous process already announced are not news to this session.
+        for (const task of registry.allTasks())
+            if (task.status !== 'running' && task.notified)
+                seenTaskIds.add(task.id);
         if (disposed)
             return;
         updateUi(ctx);

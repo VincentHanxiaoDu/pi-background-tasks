@@ -257,6 +257,8 @@ export interface BgTaskSnapshot {
   endReason?: 'interrupted' | undefined;
   /** Kernel boot id when the task started (Linux), so a later process can tell a reboot from a restart. */
   hostBootId?: string | undefined;
+  /** When the process that started the task started (epoch ms): a live pid that started later is not that process. */
+  hostStartedAt?: number | undefined;
   /** Where an ordinary POSIX shell task writes its own exit status, relative to the cwd; read when it outlives its owner. */
   exitCodePath?: string | undefined;
 }
@@ -368,6 +370,8 @@ export interface BgTask extends Omit<BgTaskSnapshot, 'name'> {
   survivedFrom?: { hostPid: number; childPid: number; processGroupId?: number } | undefined;
   /** Interval that watches an adopted task's process until it exits on its own. */
   survivorWatch?: NodeJS.Timeout | undefined;
+  /** Set synchronously when an adopted task starts settling, so a stop and the watcher cannot both settle it. */
+  survivorSettling?: boolean | undefined;
   /** Fresh-registry terminal host delivery state for an imported owner execution. */
   reloadHostDeliveryInFlight?: boolean | undefined;
   reloadHostDeliverySettled?: boolean | undefined;
@@ -1205,6 +1209,7 @@ export function snapshot(task: BgTask): BgTaskSnapshot {
     attestationPath: task.attestationPath,
     endReason: task.endReason,
     hostBootId: task.hostBootId,
+    hostStartedAt: task.hostStartedAt,
     exitCodePath: task.exitCodePath,
     delegate: task.delegate,
     fusion: task.fusion,

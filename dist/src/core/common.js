@@ -645,6 +645,10 @@ export function snapshot(task) {
         telemetryUnavailableReason: task.telemetryUnavailableReason,
         shellPolicy: task.shellPolicy,
         attestationPath: task.attestationPath,
+        endReason: task.endReason,
+        hostBootId: task.hostBootId,
+        hostStartedAt: task.hostStartedAt,
+        exitCodePath: task.exitCodePath,
         delegate: task.delegate,
         fusion: task.fusion,
     };
