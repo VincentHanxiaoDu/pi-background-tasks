@@ -1,6 +1,6 @@
 import { execFile, spawn as nodeSpawn, type SpawnOptions } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { createWriteStream, existsSync } from 'node:fs';
+import { createWriteStream, existsSync, readFileSync } from 'node:fs';
 import { mkdir, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { Api, Model } from '@earendil-works/pi-ai';
@@ -85,6 +85,8 @@ export const TASK_ADMISSION_TIMEOUT_MS = 30_000;
 /** Slack between a record's age and its process's age before the pid is treated as reused. */
 export const PID_REUSE_TOLERANCE_MS = 60_000;
 const SURVIVOR_POLL_MS = 50;
+/** How often an adopted task's process is checked for having exited on its own. */
+const SURVIVOR_WATCH_MS = 2000;
 /** How long a SIGKILL gets to be observed before it counts as still alive. */
 const SURVIVOR_KILL_SETTLE_MS = 1_000;
 const TERMINAL_PUBLICATION_DIAGNOSTIC_CHARS = 500;
@@ -1661,6 +1663,9 @@ export class BackgroundTaskRegistry {
       if (wrapperAbsPath !== undefined) await rm(wrapperAbsPath, { force: true });
       throw error;
     }
+    const telemetryWrapped = commandToSpawn !== normalizedCommand;
+    const exitCodeAbsPath = shellPolicy.supportsPosixFunctionWrapper ? join(dir.abs, `${id}.exit`) : undefined;
+    if (exitCodeAbsPath !== undefined) commandToSpawn = `${exitStatusPrelude(exitCodeAbsPath)}${commandToSpawn}`;
     const invocation =
       commandToSpawn === normalizedCommand
         ? baseInvocation
@@ -1706,7 +1711,10 @@ export class BackgroundTaskRegistry {
       shellPolicy: shellPolicySnapshot(shellPolicy),
       waiters: [],
     };
-    if (commandToSpawn !== normalizedCommand) task.telemetryWrapped = true;
+    if (telemetryWrapped) task.telemetryWrapped = true;
+    const bootId = readBootId();
+    if (bootId !== undefined) task.hostBootId = bootId;
+    if (exitCodeAbsPath !== undefined) task.exitCodePath = join(dir.display, `${id}.exit`);
     if (piTelemetryRequested && !shellPolicy.supportsPosixFunctionWrapper) {
       task.telemetryUnavailableReason =
         shellPolicy.dialect === 'cmd'
@@ -2650,29 +2658,39 @@ export class BackgroundTaskRegistry {
   }
 
   /**
-   * Adopt a task whose owning process is gone, from the record it left behind.
+   * Take over a task whose owning process is gone, from the record it left behind.
    *
-   * A record only survives its owner when the task opted into `surviveReload`; the child can outlive the
-   * process (reparented to init) while the in-memory map dies with it, so `resolveTask` cannot find an id
-   * the panel still shows. Anything else — another live owner, a dead child, a terminal status — is not
-   * adoptable. A dead child is closed as `failed` on the way out so the row does not stay running for
-   * ever. Only exact ids are adoptable: the id is joined into a path.
+   * The registry lives in one process; when that process stops (a PI WEB daemon restart, a crash, a
+   * reboot) its run directory stays on disk but no process answers for it, so the session that reopens
+   * would not know its own tasks. Every record of such a directory is taken over here:
+   * - a running ordinary shell task whose process is still alive, and is the same process (same boot,
+   *   matching age), is adopted: signaled by its process group and watched until it exits, when its own
+   *   exit-status file (`exitCodePath`) gives the result and the session is notified once;
+   * - a running task whose process is gone finishes as `failed` with `endReason: 'interrupted'`, unless
+   *   its exit-status file says how it ended; the session is notified once;
+   * - a terminal task is known again, so `bg_status` and `bg_result` answer for it; one whose owner died
+   *   before notifying is notified now.
+   * A directory whose process is alive on this boot still owns its tasks. Only exact ids are taken: the
+   * id is joined into a path.
    */
   async adoptSurvivingTask(id: string, ctx: BackgroundTaskContext): Promise<BgTask | undefined> {
     const known = this.tasks.get(id);
     if (known) return known;
     const found = await this.findSurvivingRecord(id, ctx);
     if (found === undefined) return undefined;
-    // While the process named in the run directory is alive it still owns the task, whoever asks.
-    if (found.ownerPid !== undefined && isAlive(found.ownerPid)) return undefined;
-    const task = await this.survivingTaskFromRecord(found.path);
+    const task = await this.taskOfGoneOwner(found.path, found.ownerPid);
     if (task === undefined) return undefined;
     this.tasks.set(task.id, task);
-    this.armSurvivorTimeout(task);
+    if (task.status === 'running') {
+      this.armSurvivorTimeout(task);
+      this.watchSurvivor(task);
+    } else {
+      await this.deliverLateTerminal(task);
+    }
     return task;
   }
 
-  /** Adopt every survivable record of this session, for a fresh process to serve after a restart. */
+  /** Take over every record of this session left by a process that is gone, for a fresh process after a restart. */
   async adoptSurvivingTasks(ctx: BackgroundTaskContext): Promise<number> {
     const prefix = runDirPrefix(ctx);
     const own = `${prefix}${String(process.pid)}`;
@@ -2723,28 +2741,130 @@ export class BackgroundTaskRegistry {
     return undefined;
   }
 
-  /** Build a task from a record, or answer `undefined` when the record is not an adoptable survivor. */
-  private async survivingTaskFromRecord(path: string): Promise<BgTask | undefined> {
+  /**
+   * A task from a record whose owner is gone, or `undefined` when the record is unreadable or its owner is
+   * still alive on this boot. A running record comes back adopted when its process is the same one, and
+   * otherwise settled (from its exit-status file, or as interrupted) and written back.
+   */
+  private async taskOfGoneOwner(path: string, ownerPid: number | undefined): Promise<BgTask | undefined> {
     let record: BgTaskSnapshot;
     try {
       record = JSON.parse(await readFile(path, 'utf8')) as BgTaskSnapshot;
     } catch {
       return undefined;
     }
-    const survival = record.reloadSurvival;
-    if (record.status !== 'running' || record.surviveReload !== true || survival === undefined) return undefined;
-    if (!isAlive(survival.childPid)) {
-      // Nothing is left to adopt; close the record so it does not stay a running row for ever.
-      await this.closeLostRecord(path, record);
-      return undefined;
+    const bootId = readBootId();
+    const rebooted = record.hostBootId !== undefined && bootId !== undefined && record.hostBootId !== bootId;
+    if (!rebooted && ownerPid !== undefined && isAlive(ownerPid)) return undefined;
+    // A same-process reload owner may hold the task under a different directory name; while it lives, it owns it.
+    if (!rebooted && record.reloadSurvival !== undefined && isAlive(record.reloadSurvival.hostPid)) return undefined;
+    if (record.status !== 'running') return { ...taskFromSnapshot(record, path), finalized: true };
+    const childPid = record.reloadSurvival?.childPid ?? record.pid;
+    if (!rebooted && childPid !== undefined && isOrdinaryShellRecord(record) && isAlive(childPid)) {
+      // A reused pid answers liveness too, so hold the record's age against the process's age — except on
+      // a platform without `ps` (win32), where liveness is all there is.
+      const ageMs = await processAgeMs(this.platform, childPid);
+      if (ageMs === undefined || Math.abs(ageMs - (this.now() - record.startTime)) <= PID_REUSE_TOLERANCE_MS) {
+        const task = taskFromSnapshot(record, path);
+        task.survivedFrom ??= {
+          hostPid: ownerPid ?? 0,
+          childPid,
+          ...(this.platform === 'win32' ? {} : { processGroupId: childPid }),
+        };
+        return task;
+      }
     }
-    if (isAlive(survival.hostPid)) return undefined;
-    // A reused pid answers liveness too, so hold the record's age against the process's age — except on
-    // a platform without `ps` (win32), where liveness is all there is.
-    const ageMs = await processAgeMs(this.platform, survival.childPid);
-    if (ageMs !== undefined && Math.abs(ageMs - (this.now() - record.startTime)) > PID_REUSE_TOLERANCE_MS)
-      return undefined;
-    return taskFromSnapshot(record, path);
+    const settled = await this.settleGoneTask(taskFromSnapshot(record, path), rebooted, ownerPid);
+    return settled;
+  }
+
+  /** Settle a running task whose process is gone: from its exit-status file when it wrote one, else as interrupted. */
+  private async settleGoneTask(task: BgTask, rebooted: boolean, ownerPid: number | undefined): Promise<BgTask> {
+    const exitCode = await readExitStatus(task);
+    task.survivedFrom = undefined;
+    task.endTime = this.now();
+    task.signal = null;
+    task.finalized = true;
+    if (exitCode !== undefined) {
+      task.exitCode = exitCode;
+      task.status = exitCode === 0 ? 'completed' : 'failed';
+      if (exitCode !== 0) task.error = `Exited with code ${String(exitCode)}`;
+    } else {
+      task.exitCode = null;
+      task.status = 'failed';
+      task.endReason = 'interrupted';
+      task.error = rebooted
+        ? 'Interrupted: the machine restarted before it finished'
+        : `Interrupted: the process that ran it${ownerPid === undefined ? '' : ` (pid ${String(ownerPid)})`} stopped before it finished`;
+    }
+    try {
+      await this.writeMetadata(task);
+    } catch {
+      /* the settled task is still reported; the record is rewritten when it is next written */
+    }
+    return task;
+  }
+
+  /** A task settled after its owner was gone: published and, once only, notified. */
+  private async deliverLateTerminal(task: BgTask): Promise<void> {
+    if (task.notified || !task.notifyOnCompletion) return;
+    this.onChange();
+    this.publishTerminal(task);
+    try {
+      this.notifyCompletion(task);
+    } catch (error) {
+      this.logger.error(`[background-tasks] ${error instanceof Error ? error.message : String(error)}`);
+      return;
+    }
+    try {
+      await this.writeMetadata(task);
+    } catch {
+      /* delivered; a lost write can only repeat the notice after another restart */
+    }
+  }
+
+  /** Watch an adopted task until its process exits, then settle it from its exit-status file. */
+  private watchSurvivor(task: BgTask): void {
+    const survived = task.survivedFrom;
+    if (survived === undefined) return;
+    const timer = setInterval(() => {
+      if (task.status !== 'running') {
+        clearInterval(timer);
+        return;
+      }
+      if (isAlive(survived.childPid)) return;
+      clearInterval(timer);
+      void this.settleSurvivorExit(task);
+    }, SURVIVOR_WATCH_MS);
+    timer.unref?.();
+    task.survivorWatch = timer;
+  }
+
+  private async settleSurvivorExit(task: BgTask): Promise<void> {
+    if (task.status !== 'running') return;
+    if (task.timeoutHandle !== undefined) clearTimeout(task.timeoutHandle);
+    task.timeoutHandle = undefined;
+    const exitCode = await readExitStatus(task);
+    task.endTime = this.now();
+    task.signal = null;
+    task.finalized = true;
+    task.exitCode = exitCode ?? null;
+    if (exitCode === 0) task.status = 'completed';
+    else {
+      task.status = 'failed';
+      task.error =
+        exitCode === undefined
+          ? 'Ended after the process that started it was gone; its exit status was not recorded'
+          : `Exited with code ${String(exitCode)}`;
+    }
+    try {
+      await this.writeMetadata(task);
+    } catch {
+      /* reported anyway */
+    }
+    this.pruneOldTasks();
+    await this.deliverLateTerminal(task);
+    this.onChange();
   }
 
   /** A survivor is signaled by its group and settled by polling; nothing else of it is wired any more. */
@@ -2755,6 +2875,8 @@ export class BackgroundTaskRegistry {
     reason?: string,
   ): Promise<BgTask> {
     const target = survived.processGroupId ?? survived.childPid;
+    if (task.survivorWatch !== undefined) clearInterval(task.survivorWatch);
+    task.survivorWatch = undefined;
     if (task.timeoutHandle !== undefined) clearTimeout(task.timeoutHandle);
     task.timeoutHandle = undefined;
     task.killKind = kind;
@@ -2804,27 +2926,6 @@ export class BackgroundTaskRegistry {
     const deadline = this.now() + timeoutMs;
     while (isAlive(pid) && this.now() < deadline) await delay(SURVIVOR_POLL_MS);
     return isAlive(pid);
-  }
-
-  /** Close a running record whose process is gone: it can never finish, and a stale row never clears. */
-  private async closeLostRecord(path: string, lost: BgTaskSnapshot): Promise<void> {
-    const closed = taskFromSnapshot(
-      {
-        ...lost,
-        status: 'failed',
-        endTime: this.now(),
-        exitCode: null,
-        signal: null,
-        error: 'The process that started it was gone, and so was the task',
-        notified: true,
-      },
-      path,
-    );
-    try {
-      await this.writeMetadata(closed);
-    } catch {
-      /* a lost record is best-effort: the row is stale either way */
-    }
   }
 
   async stopTask(task: BgTask, kind: KillKind, reason?: string): Promise<BgTask> {
@@ -4272,6 +4373,50 @@ function isAlive(pid: number): boolean {
   } catch (error) {
     return (error as NodeJS.ErrnoException).code === 'EPERM';
   }
+}
+
+/** The kernel boot id (Linux), read once: a record from another boot cannot be owned by a live process. */
+let cachedBootId: string | null | undefined;
+function readBootId(): string | undefined {
+  if (cachedBootId === undefined) {
+    try {
+      cachedBootId = readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim() || null;
+    } catch {
+      cachedBootId = null;
+    }
+  }
+  return cachedBootId ?? undefined;
+}
+
+/**
+ * The prelude that makes an ordinary POSIX shell task write its own exit status, so a process that adopts
+ * it after a restart learns how it ended. A signal that the shell can trap is recorded as 128+n.
+ */
+function exitStatusPrelude(exitCodeAbsPath: string): string {
+  return [
+    `__pi_bg_exit_status() { printf '%s' "$?" > ${shellQuote(exitCodeAbsPath)}; }`,
+    'trap __pi_bg_exit_status EXIT',
+    "trap 'exit 129' HUP",
+    "trap 'exit 130' INT",
+    "trap 'exit 143' TERM",
+    '',
+  ].join('\n');
+}
+
+/** The exit status a task wrote itself, or `undefined` when it wrote none. */
+async function readExitStatus(task: Pick<BgTask, 'cwd' | 'exitCodePath'>): Promise<number | undefined> {
+  if (task.exitCodePath === undefined) return undefined;
+  try {
+    const value = Number((await readFile(join(task.cwd, task.exitCodePath), 'utf8')).trim());
+    return Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** An ordinary shell task: the only kind whose process can be adopted, since nothing else of it lives in this process. */
+function isOrdinaryShellRecord(record: BgTaskSnapshot): boolean {
+  return !record.isAgent && record.delegate === undefined && record.fusion === undefined && record.attestationPath === undefined;
 }
 
 function delay(ms: number): Promise<void> {

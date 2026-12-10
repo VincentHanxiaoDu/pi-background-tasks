@@ -250,6 +250,15 @@ export interface BgTaskSnapshot {
   attestationPath?: string | undefined;
   delegate?: DelegateTaskFacts | undefined;
   fusion?: FusionTaskFacts | undefined;
+  /**
+   * Why a terminal task ended other than by itself: `interrupted` means the process that ran it (or the
+   * machine) stopped first, so the task never reported a result. Absent for a task that ended normally.
+   */
+  endReason?: 'interrupted' | undefined;
+  /** Kernel boot id when the task started (Linux), so a later process can tell a reboot from a restart. */
+  hostBootId?: string | undefined;
+  /** Where an ordinary POSIX shell task writes its own exit status, relative to the cwd; read when it outlives its owner. */
+  exitCodePath?: string | undefined;
 }
 
 export interface AttestedPiTaskFiles {
@@ -357,6 +366,8 @@ export interface BgTask extends Omit<BgTaskSnapshot, 'name'> {
    * leader is not claimed (no taskkill /T on this path).
    */
   survivedFrom?: { hostPid: number; childPid: number; processGroupId?: number } | undefined;
+  /** Interval that watches an adopted task's process until it exits on its own. */
+  survivorWatch?: NodeJS.Timeout | undefined;
   /** Fresh-registry terminal host delivery state for an imported owner execution. */
   reloadHostDeliveryInFlight?: boolean | undefined;
   reloadHostDeliverySettled?: boolean | undefined;
@@ -1192,6 +1203,9 @@ export function snapshot(task: BgTask): BgTaskSnapshot {
     telemetryUnavailableReason: task.telemetryUnavailableReason,
     shellPolicy: task.shellPolicy,
     attestationPath: task.attestationPath,
+    endReason: task.endReason,
+    hostBootId: task.hostBootId,
+    exitCodePath: task.exitCodePath,
     delegate: task.delegate,
     fusion: task.fusion,
   };

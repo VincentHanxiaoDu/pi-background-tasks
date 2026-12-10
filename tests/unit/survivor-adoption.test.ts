@@ -212,17 +212,20 @@ void describe('survivor adoption', () => {
     }
   });
 
-  void it('never adopts a running record that did not opt into survival', async () => {
+  void it('adopts a running ordinary shell task that did not opt into survival', async () => {
     const h = await setup();
     const child = spawnIdleChild();
     try {
       const path = await writeSurvivorRecord(h.cwd, 'bdead0013', child.pid);
       const record = JSON.parse(await readFile(path, 'utf8')) as Record<string, unknown>;
       record['surviveReload'] = false;
+      delete record['reloadSurvival'];
       await writeFile(path, JSON.stringify(record), 'utf8');
-      assert.equal(await h.registry.adoptSurvivingTask('bdead0013', h.ctx), undefined);
-      const kept = JSON.parse(await readFile(path, 'utf8')) as { status: string };
-      assert.equal(kept.status, 'running', 'a non-surviving record is left alone');
+      const task = await h.registry.adoptSurvivingTask('bdead0013', h.ctx);
+      assert.ok(task, 'a live task left by a restart must be reachable, not "Unknown background task ID"');
+      assert.equal(task.status, 'running');
+      assert.equal(task.survivedFrom?.childPid, child.pid);
+      assert.equal(task.survivedFrom?.processGroupId, child.pid, 'a detached task leads its own group');
     } finally {
       child.kill();
       await rm(h.root, { recursive: true, force: true });
@@ -276,20 +279,33 @@ void describe('survivor adoption', () => {
     }
   });
 
-  void it('closes a running record whose process is gone instead of leaving a stale row', async () => {
+  void it('settles a running record whose process is gone as interrupted, and notifies once', async () => {
     const h = await setup();
+    const sent: string[] = [];
+    const registry = new BackgroundTaskRegistry({
+      logger: { error: () => {} },
+      sendCompletionNotification: (message) => { sent.push(String(message.content)); },
+    });
     try {
       const path = await writeSurvivorRecord(h.cwd, 'bdead0010', DEAD_HOST_PID);
-      assert.equal(await h.registry.adoptSurvivingTask('bdead0010', h.ctx), undefined);
-      const written = JSON.parse(await readFile(path, 'utf8')) as { status: string; endTime?: number };
+      const task = await registry.adoptSurvivingTask('bdead0010', h.ctx);
+      assert.ok(task, 'the session must still know the task');
+      assert.equal(task.status, 'failed');
+      assert.equal(task.endReason, 'interrupted');
+      assert.match(task.error ?? '', /^Interrupted: /u);
+      const written = JSON.parse(await readFile(path, 'utf8')) as { status: string; endTime?: number; endReason?: string; notified?: boolean };
       assert.equal(written.status, 'failed');
+      assert.equal(written.endReason, 'interrupted');
+      assert.equal(written.notified, true, 'the notice is recorded so a later restart does not repeat it');
       assert.equal(typeof written.endTime, 'number');
+      assert.equal(sent.length, 1);
+      assert.match(sent[0] ?? '', /Interrupted/u);
     } finally {
       await rm(h.root, { recursive: true, force: true });
     }
   });
 
-  void it('ignores terminal records, non-surviving records and unknown ids', async () => {
+  void it('knows terminal records again, settles dead ones, adopts live ones, and ignores unknown ids', async () => {
     const h = await setup();
     const child = spawnIdleChild();
     try {
@@ -300,9 +316,9 @@ void describe('survivor adoption', () => {
       delete nonsurvivor['surviveReload'];
       delete nonsurvivor['reloadSurvival'];
       await writeFile(plain, JSON.stringify(nonsurvivor), 'utf8');
-      assert.equal(await h.registry.adoptSurvivingTask('bdead0003', h.ctx), undefined, 'terminal');
-      assert.equal(await h.registry.adoptSurvivingTask('bdead0004', h.ctx), undefined, 'dead child');
-      assert.equal(await h.registry.adoptSurvivingTask('bdead0017', h.ctx), undefined, 'non-surviving');
+      assert.equal((await h.registry.adoptSurvivingTask('bdead0003', h.ctx))?.status, 'completed', 'terminal');
+      assert.equal((await h.registry.adoptSurvivingTask('bdead0004', h.ctx))?.endReason, 'interrupted', 'dead child');
+      assert.equal((await h.registry.adoptSurvivingTask('bdead0017', h.ctx))?.survivedFrom?.childPid, child.pid, 'non-surviving but alive');
       assert.equal(await h.registry.adoptSurvivingTask('bnosuch00', h.ctx), undefined);
     } finally {
       child.kill();
@@ -310,7 +326,7 @@ void describe('survivor adoption', () => {
     }
   });
 
-  void it('refuses a record whose age does not match the process (pid reuse)', async () => {
+  void it('does not adopt a process whose age does not match the record (pid reuse)', async () => {
     const h = await setup();
     const child = spawnIdleChild();
     try {
@@ -318,9 +334,60 @@ void describe('survivor adoption', () => {
       const record = JSON.parse(await readFile(path, 'utf8')) as Record<string, unknown>;
       record['startTime'] = Date.now() - PID_REUSE_TOLERANCE_MS * 10; // alive, but far older than claimed
       await writeFile(path, JSON.stringify(record), 'utf8');
-      assert.equal(await h.registry.adoptSurvivingTask('bdead0007', h.ctx), undefined);
+      const task = await h.registry.adoptSurvivingTask('bdead0007', h.ctx);
+      assert.equal(task?.survivedFrom, undefined, 'a stranger with the same pid is never signalled');
+      assert.equal(task?.endReason, 'interrupted');
+      assert.equal(alive(child.pid), true, 'the stranger keeps running');
     } finally {
       child.kill();
+      await rm(h.root, { recursive: true, force: true });
+    }
+  });
+
+  void it('records the exit status an ordinary shell task writes itself, with the boot it ran on', async () => {
+    const h = await setup();
+    try {
+      const task = await h.registry.startTask(h.ctx, 'echo hi; exit 3', { name: 'exit three', isAgent: false });
+      await waitUntil(() => task.status !== 'running', 'task end');
+      assert.equal(task.exitCode, 3);
+      assert.ok(task.exitCodePath, 'a POSIX shell task names its exit-status file');
+      assert.equal(readFileSync(join(h.cwd, task.exitCodePath), 'utf8'), '3');
+      const written = JSON.parse(readFileSync(task.metadataAbsPath, 'utf8')) as { exitCodePath?: string; hostBootId?: string };
+      assert.equal(written.exitCodePath, task.exitCodePath);
+      if (process.platform === 'linux') assert.ok(written.hostBootId, 'Linux records the boot id');
+    } finally {
+      await rm(h.root, { recursive: true, force: true });
+    }
+  });
+
+  void it('watches an adopted task to its own end and reports its recorded exit status once', async () => {
+    const h = await setup();
+    const sent: string[] = [];
+    const registry = new BackgroundTaskRegistry({
+      logger: { error: () => {} },
+      sendCompletionNotification: (message) => { sent.push(String(message.content)); },
+    });
+    const exitFile = join(h.cwd, '.pi', 'tasks', `${SESSION}-${String(DEAD_HOST_PID)}`, 'bdead0020.exit');
+    const child = spawn('/bin/sh', ['-c', `sleep 1; printf 0 > '${exitFile}'`], { detached: true, stdio: 'ignore' });
+    child.unref();
+    try {
+      const path = await writeSurvivorRecord(h.cwd, 'bdead0020', child.pid as number);
+      const record = JSON.parse(await readFile(path, 'utf8')) as Record<string, unknown>;
+      record['surviveReload'] = false;
+      delete record['reloadSurvival'];
+      record['exitCodePath'] = join('.pi', 'tasks', `${SESSION}-${String(DEAD_HOST_PID)}`, 'bdead0020.exit');
+      await writeFile(path, JSON.stringify(record), 'utf8');
+      const task = await registry.adoptSurvivingTask('bdead0020', h.ctx);
+      assert.equal(task?.status, 'running');
+      await waitUntil(() => task?.status !== 'running', 'adopted task end', 8000);
+      assert.equal(task?.status, 'completed');
+      assert.equal(task?.exitCode, 0);
+      assert.equal(sent.length, 1, 'the end of an adopted task is notified once');
+      const written = JSON.parse(await readFile(path, 'utf8')) as { status: string; notified: boolean };
+      assert.equal(written.status, 'completed');
+      assert.equal(written.notified, true);
+    } finally {
+      try { process.kill(-(child.pid as number), 'SIGKILL'); } catch { /* gone */ }
       await rm(h.root, { recursive: true, force: true });
     }
   });
@@ -336,11 +403,12 @@ void describe('survivor adoption', () => {
       await writeSurvivorRecord(h.cwd, 'bdead0015', child.pid, 'running', DEAD_HOST_PID, 'other-session');
       await writeSurvivorRecord(h.cwd, 'bdead0016', child.pid, 'running', process.pid);
 
-      assert.equal(await h.registry.adoptSurvivingTasks(h.ctx), 1);
+      assert.equal(await h.registry.adoptSurvivingTasks(h.ctx), 2);
       assert.deepEqual(
-        h.registry.allTasks().map((task) => task.id),
-        ['bdead0005'],
+        h.registry.allTasks().map((task) => task.id).sort(),
+        ['bdead0005', 'bdead0006'],
       );
+      assert.equal(h.registry.allTasks().find((task) => task.id === 'bdead0006')?.endReason, 'interrupted');
       // A second pass must not duplicate what it already took over.
       assert.equal(await h.registry.adoptSurvivingTasks(h.ctx), 0);
     } finally {
