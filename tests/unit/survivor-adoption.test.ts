@@ -220,6 +220,7 @@ void describe('survivor adoption', () => {
       const record = JSON.parse(await readFile(path, 'utf8')) as Record<string, unknown>;
       record['surviveReload'] = false;
       delete record['reloadSurvival'];
+      record['exitCodePath'] = join('.pi', 'tasks', `${SESSION}-${String(DEAD_HOST_PID)}`, 'bdead0013.exit');
       await writeFile(path, JSON.stringify(record), 'utf8');
       const task = await h.registry.adoptSurvivingTask('bdead0013', h.ctx);
       assert.ok(task, 'a live task left by a restart must be reachable, not "Unknown background task ID"');
@@ -320,10 +321,18 @@ void describe('survivor adoption', () => {
       const nonsurvivor = JSON.parse(await readFile(plain, 'utf8')) as Record<string, unknown>;
       delete nonsurvivor['surviveReload'];
       delete nonsurvivor['reloadSurvival'];
+      nonsurvivor['exitCodePath'] = join('.pi', 'tasks', `${SESSION}-${String(DEAD_HOST_PID)}`, 'bdead0017.exit');
       await writeFile(plain, JSON.stringify(nonsurvivor), 'utf8');
+      const agent = await writeSurvivorRecord(h.cwd, 'bdead0018', child.pid);
+      const delegate = JSON.parse(await readFile(agent, 'utf8')) as Record<string, unknown>;
+      delete delegate['surviveReload'];
+      delete delegate['reloadSurvival'];
+      delegate['isAgent'] = true;
+      await writeFile(agent, JSON.stringify(delegate), 'utf8');
       assert.equal((await h.registry.adoptSurvivingTask('bdead0003', h.ctx))?.status, 'completed', 'terminal');
       assert.equal((await h.registry.adoptSurvivingTask('bdead0004', h.ctx))?.endReason, 'interrupted', 'dead child');
       assert.equal((await h.registry.adoptSurvivingTask('bdead0017', h.ctx))?.survivedFrom?.childPid, child.pid, 'non-surviving but alive');
+      assert.equal(await h.registry.adoptSurvivingTask('bdead0018', h.ctx), undefined, 'a live task that records no exit status is left running, not adopted');
       assert.equal(await h.registry.adoptSurvivingTask('bnosuch00', h.ctx), undefined);
     } finally {
       child.kill();

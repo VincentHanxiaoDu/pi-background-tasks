@@ -1216,6 +1216,11 @@ export function snapshot(task: BgTask): BgTaskSnapshot {
   };
 }
 
+/** A task's state for a reader: one the tool settled after a restart or a stopping signal is interrupted, whatever status it carries. */
+export function shownStatus(task: Pick<BgTaskSnapshot, 'status' | 'endReason'>): string {
+  return task.endReason === 'interrupted' ? 'interrupted' : task.status;
+}
+
 export function formatSnapshotList(tasks: BgTaskSnapshot[], now = Date.now()): string {
   if (tasks.length === 0) return 'No background tasks in this Pi extension runtime.';
   return tasks
@@ -1229,7 +1234,7 @@ export function formatSnapshotList(tasks: BgTaskSnapshot[], now = Date.now()): s
               ? '■'
               : '✗';
       const age = formatDuration((task.endTime ?? now) - task.startTime);
-      const code = task.exitCode !== undefined ? ` exit=${String(task.exitCode)}` : '';
+      const code = task.exitCode !== undefined && task.exitCode !== null ? ` exit=${String(task.exitCode)}` : '';
       const pid = task.pid !== undefined ? ` pid=${String(task.pid)}` : '';
       const error = task.error ? ` error=${truncateChars(task.error, 80)}` : '';
       const telemetry = [
@@ -1241,7 +1246,7 @@ export function formatSnapshotList(tasks: BgTaskSnapshot[], now = Date.now()): s
         .filter(Boolean)
         .join(' ');
       const telemetryText = telemetry ? ` ${telemetry}` : '';
-      return `${statusIcon} ${task.id} ${task.status} ${age}${code}${pid}${telemetryText} — ${truncateChars(taskDisplayName(task), COMMAND_PREVIEW_CHARS)}${error}\n    output: ${task.outputPath}`;
+      return `${statusIcon} ${task.id} ${shownStatus(task)} ${age}${code}${pid}${telemetryText} — ${truncateChars(taskDisplayName(task), COMMAND_PREVIEW_CHARS)}${error}\n    output: ${task.outputPath}`;
     })
     .join('\n');
 }

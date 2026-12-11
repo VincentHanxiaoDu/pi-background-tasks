@@ -1106,6 +1106,7 @@ export class BackgroundTaskRegistry {
             shellPolicy: shellPolicySnapshot(shellPolicy),
             waiters: [],
         };
+        stampHostIdentity(task);
         const launchNonce = randomBytes(16).toString('hex');
         this.assertTaskAdmissionOpen('a background task', admission);
         this.tasks.set(id, task);
@@ -1294,10 +1295,7 @@ export class BackgroundTaskRegistry {
         };
         if (telemetryWrapped)
             task.telemetryWrapped = true;
-        const bootId = readBootId();
-        if (bootId !== undefined)
-            task.hostBootId = bootId;
-        task.hostStartedAt = HOST_STARTED_AT;
+        stampHostIdentity(task);
         if (exitCodeAbsPath !== undefined)
             task.exitCodePath = join(dir.display, `${id}.exit`);
         if (piTelemetryRequested && !shellPolicy.supportsPosixFunctionWrapper) {
@@ -1361,7 +1359,12 @@ export class BackgroundTaskRegistry {
                     status = 'failed';
                     error = task.error ?? `Output exceeded cap of ${formatSize(this.maxOutputBytes)}`;
                 }
-                else if ((code ?? 0) === 0) {
+                else if (trapped !== undefined) {
+                    status = 'failed';
+                    task.endReason = 'interrupted';
+                    error = interruptedBySignal(trapped);
+                }
+                else if (code === 0) {
                     status = 'completed';
                 }
                 else {
@@ -1509,6 +1512,7 @@ export class BackgroundTaskRegistry {
             terminalPublicationGate: request.terminalPublicationGate,
             waiters: [],
         };
+        stampHostIdentity(task);
         this.assertTaskAdmissionOpen('a managed background task', admission);
         this.tasks.set(task.id, task);
         const stream = createWriteStream(outputAbsPath, { flags: 'a', encoding: 'utf8' });
@@ -1653,6 +1657,7 @@ export class BackgroundTaskRegistry {
             terminalPublishAttempts: 0,
             waiters: [],
         };
+        stampHostIdentity(task);
         this.assertTaskAdmissionOpen('a delegate task', admission);
         this.tasks.set(id, task);
         const stream = createWriteStream(outputAbsPath, { flags: 'a', encoding: 'utf8' });
@@ -1685,10 +1690,7 @@ export class BackgroundTaskRegistry {
                 this.writeNotice(task, `\n[delegate spawn error: ${error.message}]\n`);
                 void this.finalizeTask(task, 'failed', null, undefined, error.message);
             });
-            child.on('close', (closeCode, closeSignal) => {
-                const trapped = closeSignal === null && closeCode !== null && closeCode > 128 ? trappedSignalOf(task) : undefined;
-                const code = trapped === undefined ? closeCode : null;
-                const signalName = trapped ?? closeSignal;
+            child.on('close', (code, signalName) => {
                 let status;
                 let error;
                 if (task.killKind === 'user' || task.killKind === 'shutdown') {
@@ -1698,7 +1700,7 @@ export class BackgroundTaskRegistry {
                     status = 'failed';
                     error = task.error ?? `Timed out after ${String(request.timeoutSeconds ?? 0)}s`;
                 }
-                else if ((code ?? 0) === 0) {
+                else if (code === 0) {
                     status = 'completed';
                 }
                 else {
@@ -1845,6 +1847,7 @@ export class BackgroundTaskRegistry {
             terminalPublishAttempts: 0,
             waiters: [],
         };
+        stampHostIdentity(task);
         const admissionArtifacts = [
             paths.outputAbsPath,
             paths.eventsAbsPath,
@@ -2225,6 +2228,11 @@ export class BackgroundTaskRegistry {
             const sameProcess = ageMs === undefined
                 ? this.platform === 'win32' && isOrdinaryShellRecord(record)
                 : Math.abs(ageMs - (this.now() - record.startTime)) <= PID_REUSE_TOLERANCE_MS;
+            // A live task that records no exit status (a delegate, Fusion or attested run) could only be settled
+            // Interrupted when it ends, even after a success: it is left running, as its record says.
+            const settlesItself = record.exitCodePath !== undefined || record.surviveReload === true || (this.platform === 'win32' && isOrdinaryShellRecord(record));
+            if (sameProcess && !settlesItself)
+                return undefined;
             if (sameProcess) {
                 const task = taskFromSnapshot(record, path);
                 task.survivedFrom ??= {
@@ -2383,14 +2391,17 @@ export class BackgroundTaskRegistry {
         task.status = kind === 'user' || kind === 'shutdown' ? 'killed' : 'failed';
         task.endTime = this.now();
         task.exitCode = null;
+        if (kind === 'shutdown')
+            task.endReason = 'interrupted';
         if (!gone)
             task.error ??= `Did not exit after SIGKILL (pid ${String(survived.childPid)})`;
         else if (kind === 'user' || kind === 'shutdown')
             task.error ??= 'Stopped after the process that started it was gone';
         else
             task.error ??= `Ended by ${kind} after the process that started it was gone`;
-        // Nothing will deliver this one's notification; claim it so a restart cannot notify twice.
-        task.notified = true;
+        // Nothing in this process will deliver its notification; a shutdown leaves it to the next takeover, any other stop claims it.
+        if (kind !== 'shutdown')
+            task.notified = true;
         await this.writeMetadata(task);
         this.onChange();
         this.publishTerminal(task);
@@ -3556,7 +3567,7 @@ export class BackgroundTaskRegistry {
         if (!task.notifyOnCompletion || task.notified || this.shuttingDown)
             return;
         task.notified = true;
-        const exit = task.exitCode === undefined ? '' : `\n  <exit-code>${String(task.exitCode)}</exit-code>`;
+        const exit = task.exitCode === undefined || task.exitCode === null ? '' : `\n  <exit-code>${String(task.exitCode)}</exit-code>`;
         const error = task.error ? `\n  <error>${escapeXml(task.error)}</error>` : '';
         const taskName = taskDisplayName(task);
         const guidance = task.fusion === undefined
@@ -3794,7 +3805,17 @@ function applyExitStatus(task, status, interruptedError) {
     task.exitCode = null;
     task.status = 'failed';
     task.endReason = 'interrupted';
-    task.error = status === undefined ? interruptedError : `Interrupted: stopped by ${status.signal} (a restart, or the system stopped it)`;
+    task.error = status === undefined ? interruptedError : interruptedBySignal(status.signal);
+}
+/** Record which process started a task, so a later process can tell its owner gone from alive, whatever kind of task it is. */
+function stampHostIdentity(task) {
+    const bootId = readBootId();
+    if (bootId !== undefined)
+        task.hostBootId = bootId;
+    task.hostStartedAt = HOST_STARTED_AT;
+}
+function interruptedBySignal(signal) {
+    return `Interrupted: stopped by ${signal} (a restart, or the system stopped it)`;
 }
 async function mtimeOf(path) {
     try {

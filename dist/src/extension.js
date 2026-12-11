@@ -3,7 +3,7 @@ import { realpathSync } from 'node:fs';
 import { formatSize } from '@earendil-works/pi-coding-agent';
 import { Text } from '@earendil-works/pi-tui';
 import { Type } from 'typebox';
-import { DEFAULT_LOG_BYTES, MAX_LOG_BYTES, deriveCompletionDeliveryGuidance, deriveTaskNameFromCommand, formatSnapshotList, formatUpdateSegment, isNewerVersion, normalizeMaxBytes, normalizeTaskName, parseBgCommandArgs, taskDisplayName, truncateChars, ReloadSurvivalError, rejectSurvivalForTaskKind, } from './core/common.js';
+import { DEFAULT_LOG_BYTES, MAX_LOG_BYTES, deriveCompletionDeliveryGuidance, deriveTaskNameFromCommand, formatSnapshotList, formatUpdateSegment, isNewerVersion, normalizeMaxBytes, normalizeTaskName, parseBgCommandArgs, shownStatus, taskDisplayName, truncateChars, ReloadSurvivalError, rejectSurvivalForTaskKind, } from './core/common.js';
 import { fetchLatestVersion, readPackageInfo, } from './core/update-check.js';
 import { BackgroundTaskRegistry } from './core/registry.js';
 import { getProcessReloadShellOwnerV1, makeReloadShellIdentity, } from './core/reload-shell-owner.js';
@@ -497,20 +497,25 @@ export default async function backgroundTasksExtension(pi) {
         }
     }
     pi.registerMessageRenderer('background-task-notification', (message, _options, theme) => {
-        const task = message.details;
-        const status = task?.status ?? 'completed';
-        const color = status === 'completed'
-            ? 'success'
-            : status === 'failed'
-                ? 'error'
-                : status === 'killed'
-                    ? 'warning'
-                    : 'accent';
-        const id = task?.id ?? 'background task';
-        const name = task ? taskDisplayName(task) : 'Background task';
-        const output = task?.outputPath ? `\n${theme.fg('dim', `Output: ${task.outputPath}`)}` : '';
-        const error = task?.error ? `\n${theme.fg('error', task.error)}` : '';
-        return new Text(`${theme.fg(color, `[bg ${status}]`)} ${theme.fg('accent', name)} ${theme.fg('dim', `(${id})`)}${output}${error}`, 0, 0);
+        const details = message.details;
+        // A takeover after a restart announces every task it settled in one notice.
+        const tasks = details?.tasks !== undefined && details.tasks.length > 0 ? details.tasks : [details];
+        const line = (task) => {
+            const status = task === undefined ? 'completed' : shownStatus(task);
+            const color = status === 'completed'
+                ? 'success'
+                : status === 'failed'
+                    ? 'error'
+                    : status === 'killed' || status === 'interrupted'
+                        ? 'warning'
+                        : 'accent';
+            const id = task?.id ?? 'background task';
+            const name = task ? taskDisplayName(task) : 'Background task';
+            const output = task?.outputPath ? `\n${theme.fg('dim', `Output: ${task.outputPath}`)}` : '';
+            const error = task?.error ? `\n${theme.fg('error', task.error)}` : '';
+            return `${theme.fg(color, `[bg ${status}]`)} ${theme.fg('accent', name)} ${theme.fg('dim', `(${id})`)}${output}${error}`;
+        };
+        return new Text(tasks.map(line).join('\n'), 0, 0);
     });
     async function scheduleUpdateCheck(ctx) {
         if (disposed || updateCheckStarted)
