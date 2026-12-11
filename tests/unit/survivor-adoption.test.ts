@@ -402,6 +402,45 @@ void describe('survivor adoption', () => {
     }
   });
 
+
+  void it('settles an adopted task that a signal stopped as interrupted, naming the signal', async () => {
+    const h = await setup();
+    const sent: string[] = [];
+    const registry = new BackgroundTaskRegistry({
+      logger: { error: () => {} },
+      sendCompletionNotification: (message) => { sent.push(String(message.content)); },
+    });
+    const exitFile = join(h.cwd, '.pi', 'tasks', `${SESSION}-${String(DEAD_HOST_PID)}`, 'bdead0021.exit');
+    const child = spawn('/bin/sh', ['-c', `sleep 1; printf SIGTERM > '${exitFile}'`], { detached: true, stdio: 'ignore' });
+    child.unref();
+    try {
+      const path = await writeSurvivorRecord(h.cwd, 'bdead0021', child.pid as number);
+      const record = JSON.parse(await readFile(path, 'utf8')) as Record<string, unknown>;
+      record['surviveReload'] = false;
+      delete record['reloadSurvival'];
+      record['exitCodePath'] = join('.pi', 'tasks', `${SESSION}-${String(DEAD_HOST_PID)}`, 'bdead0021.exit');
+      record['hostStartedAt'] = Date.now() - 60_000;
+      await writeFile(path, JSON.stringify(record), 'utf8');
+      const task = await registry.adoptSurvivingTask('bdead0021', h.ctx);
+      assert.equal(task?.status, 'running');
+      await waitUntil(() => task?.status !== 'running' && sent.length > 0, 'adopted task end and its notice', 8000);
+      assert.equal(task?.status, 'failed');
+      assert.equal(task?.endReason, 'interrupted');
+      assert.equal(task?.signal, 'SIGTERM');
+      assert.equal(task?.exitCode, null);
+      assert.equal(sent.length, 1, 'the end of an adopted task is notified once');
+      // The notice is sent before its notified flag is written, so wait for that write.
+      await waitUntil(() => {
+        try { return (JSON.parse(readFileSync(path, 'utf8')) as { notified?: boolean }).notified === true; } catch { return false; }
+      }, 'notified flag on disk');
+      const written = JSON.parse(await readFile(path, 'utf8')) as { status: string; notified: boolean };
+      assert.equal(written.status, 'failed');
+      assert.equal(written.notified, true);
+    } finally {
+      try { process.kill(-(child.pid as number), 'SIGKILL'); } catch { /* gone */ }
+      await rm(h.root, { recursive: true, force: true });
+    }
+  });
   void it('settles a restart in one notice that starts no turn, and keeps old-version records quiet', async () => {
     const h = await setup();
     const sent: string[] = [];

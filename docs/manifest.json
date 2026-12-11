@@ -62,7 +62,7 @@
       "state": "stale-authored-prose"
     },
     {
-      "authored_body_sha256": "sha256:163d5da8235656cd629bf12266afe59c88b7f9336398a2871b41888a446ea80f",
+      "authored_body_sha256": "sha256:844c00514d1e6468a4afb7c76892431d10df9a755107652b725804cf60b4a446",
       "covers_sources": [
         "src/core/common.ts",
         "src/core/registry.ts",

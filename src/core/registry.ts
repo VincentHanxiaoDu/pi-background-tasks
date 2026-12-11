@@ -212,7 +212,8 @@ export interface CompletionNotificationMessage {
   customType: 'background-task-notification';
   content: string;
   display: true;
-  details: BgTaskSnapshot;
+  /** One task's snapshot; a notice that announces several tasks also lists each of them in `tasks`. */
+  details: BgTaskSnapshot & { tasks?: BgTaskSnapshot[] };
 }
 
 export interface CompletionNotificationOptions {
@@ -1775,7 +1776,10 @@ export class BackgroundTaskRegistry {
         void this.finalizeTask(task, 'failed', null, undefined, error.message);
       });
 
-      child.on('close', (code, signalName) => {
+      child.on('close', (closeCode, closeSignal) => {
+        const trapped = closeSignal === null && closeCode !== null && closeCode > 128 ? trappedSignalOf(task) : undefined;
+        const code = trapped === undefined ? closeCode : null;
+        const signalName = trapped ?? closeSignal;
         let status: TaskStatus;
         let error: string | undefined;
         if (task.killKind === 'user' || task.killKind === 'shutdown') {
@@ -2161,7 +2165,10 @@ export class BackgroundTaskRegistry {
         this.writeNotice(task, `\n[delegate spawn error: ${error.message}]\n`);
         void this.finalizeTask(task, 'failed', null, undefined, error.message);
       });
-      child.on('close', (code, signalName) => {
+      child.on('close', (closeCode, closeSignal) => {
+        const trapped = closeSignal === null && closeCode !== null && closeCode > 128 ? trappedSignalOf(task) : undefined;
+        const code = trapped === undefined ? closeCode : null;
+        const signalName = trapped ?? closeSignal;
         let status: TaskStatus;
         let error: string | undefined;
         if (task.killKind === 'user' || task.killKind === 'shutdown') {
@@ -2866,7 +2873,8 @@ export class BackgroundTaskRegistry {
           customType: 'background-task-notification',
           content: lateTerminalNotice(due),
           display: true,
-          details: snapshot(due[0] as BgTask),
+          // The first task's fields stay at the top for readers of single notices; `tasks` holds every task it announces.
+          details: due.length === 1 ? snapshot(due[0] as BgTask) : { ...snapshot(due[0] as BgTask), tasks: due.map(snapshot) },
         },
         { deliverAs: 'followUp', triggerTurn: false },
       );
@@ -4447,45 +4455,78 @@ function readBootId(): string | undefined {
 
 /**
  * The prelude that makes an ordinary POSIX shell task write its own exit status, so a process that adopts
- * it after a restart learns how it ended. A signal that the shell can trap is recorded as 128+n.
+ * it after a restart learns how it ended. A signal that the shell can trap (HUP, INT, TERM: what a restart
+ * or a stopping service manager sends) is recorded by name, so the task still ends as stopped by that signal
+ * rather than as an ordinary exit 128+n; the shell exits 128+n as it would have.
  */
 function exitStatusPrelude(exitCodeAbsPath: string): string {
   return [
-    `__pi_bg_exit_status() { printf '%s' "$?" > ${shellQuote(exitCodeAbsPath)}; }`,
+    '__pi_bg_signal=',
+    `__pi_bg_exit_status() { __pi_bg_code=$?; printf '%s' "\${__pi_bg_signal:-$__pi_bg_code}" > ${shellQuote(exitCodeAbsPath)}; }`,
     'trap __pi_bg_exit_status EXIT',
-    "trap 'exit 129' HUP",
-    "trap 'exit 130' INT",
-    "trap 'exit 143' TERM",
+    "trap '__pi_bg_signal=SIGHUP; exit 129' HUP",
+    "trap '__pi_bg_signal=SIGINT; exit 130' INT",
+    "trap '__pi_bg_signal=SIGTERM; exit 143' TERM",
     '',
   ].join('\n');
 }
 
+/** How a task ended by its own account: an exit code, or the signal that stopped it. */
+type ExitStatus = { readonly code: number } | { readonly signal: TrappedSignal };
+type TrappedSignal = 'SIGHUP' | 'SIGINT' | 'SIGTERM';
+const TRAPPED_SIGNALS: ReadonlySet<string> = new Set<TrappedSignal>(['SIGHUP', 'SIGINT', 'SIGTERM']);
+
+function isTrappedSignal(text: string): text is TrappedSignal {
+  return TRAPPED_SIGNALS.has(text);
+}
+
+function parseExitStatus(raw: string): ExitStatus | undefined {
+  const text = raw.trim();
+  if (isTrappedSignal(text)) return { signal: text };
+  if (!/^\d{1,3}$/u.test(text)) return undefined;
+  const value = Number(text);
+  return value <= 255 ? { code: value } : undefined;
+}
+
 /** The exit status a task wrote itself, or `undefined` when it wrote none (or a truncated, unreadable one). */
-async function readExitStatus(task: Pick<BgTask, 'cwd' | 'exitCodePath'>): Promise<number | undefined> {
+async function readExitStatus(task: Pick<BgTask, 'cwd' | 'exitCodePath'>): Promise<ExitStatus | undefined> {
   if (task.exitCodePath === undefined) return undefined;
   try {
-    const raw = (await readFile(join(task.cwd, task.exitCodePath), 'utf8')).trim();
-    if (!/^\d{1,3}$/u.test(raw)) return undefined;
-    const value = Number(raw);
-    return value <= 255 ? value : undefined;
+    return parseExitStatus(await readFile(join(task.cwd, task.exitCodePath), 'utf8'));
   } catch {
     return undefined;
   }
 }
 
-/** Settle a task from the exit status it wrote, or as interrupted with `interruptedError` when it wrote none. */
-function applyExitStatus(task: BgTask, exitCode: number | undefined, interruptedError: string): void {
-  task.signal = null;
-  task.finalized = true;
-  task.exitCode = exitCode ?? null;
-  if (exitCode === undefined) {
-    task.status = 'failed';
-    task.endReason = 'interrupted';
-    task.error = interruptedError;
-  } else {
-    task.status = exitCode === 0 ? 'completed' : 'failed';
-    if (exitCode !== 0) task.error = `Exited with code ${String(exitCode)}`;
+/** The signal a live task's own trap recorded, for a close that reports only the shell's 128+n exit. */
+function trappedSignalOf(task: Pick<BgTask, 'cwd' | 'exitCodePath'>): TrappedSignal | undefined {
+  if (task.exitCodePath === undefined) return undefined;
+  try {
+    const status = parseExitStatus(readFileSync(join(task.cwd, task.exitCodePath), 'utf8'));
+    return status !== undefined && 'signal' in status ? status.signal : undefined;
+  } catch {
+    return undefined;
   }
+}
+
+/**
+ * Settle a task from the exit status it wrote: an exit code is its result; a signal, or no status at all,
+ * means something stopped it from outside, so it ends interrupted (`interruptedError` says what is known).
+ */
+function applyExitStatus(task: BgTask, status: ExitStatus | undefined, interruptedError: string): void {
+  task.finalized = true;
+  if (status !== undefined && 'code' in status) {
+    task.signal = null;
+    task.exitCode = status.code;
+    task.status = status.code === 0 ? 'completed' : 'failed';
+    if (status.code !== 0) task.error = `Exited with code ${String(status.code)}`;
+    return;
+  }
+  task.signal = status?.signal ?? null;
+  task.exitCode = null;
+  task.status = 'failed';
+  task.endReason = 'interrupted';
+  task.error = status === undefined ? interruptedError : `Interrupted: stopped by ${status.signal} (a restart, or the system stopped it)`;
 }
 
 /** When a task last wrote output (epoch ms): the nearest a record can say to when it stopped. */
