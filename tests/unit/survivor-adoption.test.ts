@@ -389,6 +389,10 @@ void describe('survivor adoption', () => {
       assert.equal(task?.status, 'completed');
       assert.equal(task?.exitCode, 0);
       assert.equal(sent.length, 1, 'the end of an adopted task is notified once');
+      // The notice is sent before its notified flag is written, so wait for that write.
+      await waitUntil(() => {
+        try { return (JSON.parse(readFileSync(path, 'utf8')) as { notified?: boolean }).notified === true; } catch { return false; }
+      }, 'notified flag on disk');
       const written = JSON.parse(await readFile(path, 'utf8')) as { status: string; notified: boolean };
       assert.equal(written.status, 'completed');
       assert.equal(written.notified, true);
@@ -422,6 +426,46 @@ void describe('survivor adoption', () => {
       const quiet = JSON.parse(await readFile(old, 'utf8')) as { notified: boolean; endReason?: string };
       assert.equal(quiet.notified, true);
       assert.equal(quiet.endReason, 'interrupted');
+      const sent2: string[] = [];
+      const again = new BackgroundTaskRegistry({
+        logger: { error: () => {} },
+        sendCompletionNotification: (m) => { sent2.push(String(m.content)); },
+      });
+      await again.adoptSurvivingTasks(h.ctx);
+      assert.equal(sent2.length, 0, 'a later restart never repeats the notice');
+    } finally {
+      await rm(h.root, { recursive: true, force: true });
+    }
+  });
+
+  void it('retries a late notice that failed to send on the next restart, then never again', async () => {
+    const h = await setup();
+    const failing = new BackgroundTaskRegistry({
+      logger: { error: () => {} },
+      sendCompletionNotification: () => { throw new Error('send failed'); },
+    });
+    try {
+      const path = await writeSurvivorRecord(h.cwd, 'bdead0010', DEAD_HOST_PID);
+      const record = JSON.parse(await readFile(path, 'utf8')) as Record<string, unknown>;
+      record['hostStartedAt'] = Date.now() - 60_000; // written by a version that records its identity
+      await writeFile(path, JSON.stringify(record), 'utf8');
+      await failing.adoptSurvivingTask('bdead0010', h.ctx);
+      const written = JSON.parse(await readFile(path, 'utf8')) as { notified?: boolean };
+      assert.notEqual(written.notified, true, 'a notice that failed to send is not recorded as sent');
+      const sent: string[] = [];
+      const retry = new BackgroundTaskRegistry({
+        logger: { error: () => {} },
+        sendCompletionNotification: (m) => { sent.push(String(m.content)); },
+      });
+      await retry.adoptSurvivingTask('bdead0010', h.ctx);
+      assert.equal(sent.length, 1, 'the next restart delivers the notice that failed');
+      const sentLater: string[] = [];
+      const later = new BackgroundTaskRegistry({
+        logger: { error: () => {} },
+        sendCompletionNotification: (m) => { sentLater.push(String(m.content)); },
+      });
+      await later.adoptSurvivingTask('bdead0010', h.ctx);
+      assert.equal(sentLater.length, 0, 'once delivered, a later restart does not repeat it');
     } finally {
       await rm(h.root, { recursive: true, force: true });
     }

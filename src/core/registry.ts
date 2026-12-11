@@ -2670,8 +2670,9 @@ export class BackgroundTaskRegistry {
    * The registry lives in one process; when that process stops (a PI WEB daemon restart, a crash, a
    * reboot) its run directory stays on disk but no process answers for it, so the session that reopens
    * would not know its own tasks. Every record of such a directory is taken over here:
-   * - a running ordinary shell task whose process is still alive, and is the same process (same boot,
-   *   matching age), is adopted: signaled by its process group and watched until it exits, when its own
+   * - a running task whose process is still alive, and is the same process (same boot, matching age),
+   *   is adopted, whatever kind of task it is (on win32, where `ps` cannot give the age, only an ordinary
+   *   shell task is adopted, on liveness alone): signaled by its process group and watched until it exits, when its own
    *   exit-status file (`exitCodePath`) gives the result and the session is notified once;
    * - a running task whose process is gone finishes as `failed` with `endReason: 'interrupted'`, unless
    *   its exit-status file says how it ended; the session is notified once;
@@ -2833,20 +2834,13 @@ export class BackgroundTaskRegistry {
     const exitCode = await readExitStatus(task);
     task.survivedFrom = undefined;
     task.endTime = (await lastOutputAt(task)) ?? this.now();
-    task.signal = null;
-    task.finalized = true;
-    if (exitCode !== undefined) {
-      task.exitCode = exitCode;
-      task.status = exitCode === 0 ? 'completed' : 'failed';
-      if (exitCode !== 0) task.error = `Exited with code ${String(exitCode)}`;
-    } else {
-      task.exitCode = null;
-      task.status = 'failed';
-      task.endReason = 'interrupted';
-      task.error = rebooted
+    applyExitStatus(
+      task,
+      exitCode,
+      rebooted
         ? 'Interrupted: the machine restarted before it finished'
-        : `Interrupted: the process that ran it${ownerPid === undefined ? '' : ` (pid ${String(ownerPid)})`} stopped before it finished`;
-    }
+        : `Interrupted: the process that ran it${ownerPid === undefined ? '' : ` (pid ${String(ownerPid)})`} stopped before it finished`,
+    );
     try {
       await this.writeMetadata(task);
     } catch {
@@ -2908,18 +2902,7 @@ export class BackgroundTaskRegistry {
     task.timeoutHandle = undefined;
     const exitCode = await readExitStatus(task);
     task.endTime = this.now();
-    task.signal = null;
-    task.finalized = true;
-    task.exitCode = exitCode ?? null;
-    if (exitCode === 0) task.status = 'completed';
-    else if (exitCode !== undefined) {
-      task.status = 'failed';
-      task.error = `Exited with code ${String(exitCode)}`;
-    } else {
-      task.status = 'failed';
-      task.endReason = 'interrupted';
-      task.error = 'Interrupted: it ended after a restart without recording its result';
-    }
+    applyExitStatus(task, exitCode, 'Interrupted: it ended after a restart without recording its result');
     try {
       await this.writeMetadata(task);
     } catch {
@@ -2934,7 +2917,7 @@ export class BackgroundTaskRegistry {
     await this.deliverLateTerminals([task]);
   }
 
-  /** A survivor is signaled by its group and settled by polling; nothing else of it is wired any more. */
+  /** Stop an adopted survivor: signal its group and settle by polling. Clears the exit watcher (watchSurvivor) first and marks survivorSettling, so settleSurvivorExit cannot settle it a second time. */
   private async stopSurvivor(
     task: BgTask,
     survived: NonNullable<BgTask['survivedFrom']>,
@@ -4490,6 +4473,21 @@ async function readExitStatus(task: Pick<BgTask, 'cwd' | 'exitCodePath'>): Promi
   }
 }
 
+/** Settle a task from the exit status it wrote, or as interrupted with `interruptedError` when it wrote none. */
+function applyExitStatus(task: BgTask, exitCode: number | undefined, interruptedError: string): void {
+  task.signal = null;
+  task.finalized = true;
+  task.exitCode = exitCode ?? null;
+  if (exitCode === undefined) {
+    task.status = 'failed';
+    task.endReason = 'interrupted';
+    task.error = interruptedError;
+  } else {
+    task.status = exitCode === 0 ? 'completed' : 'failed';
+    if (exitCode !== 0) task.error = `Exited with code ${String(exitCode)}`;
+  }
+}
+
 /** When a task last wrote output (epoch ms): the nearest a record can say to when it stopped. */
 async function lastOutputAt(task: Pick<BgTask, 'outputAbsPath'>): Promise<number | undefined> {
   try {
@@ -4522,7 +4520,7 @@ function lateTerminalNotice(tasks: readonly BgTask[]): string {
   return lines.join('\n');
 }
 
-/** An ordinary shell task: the only kind whose process can be adopted, since nothing else of it lives in this process. */
+/** An ordinary shell task: the only kind adopted on liveness alone where the process age cannot be checked (win32), since nothing else of it lives in this process. */
 function isOrdinaryShellRecord(record: BgTaskSnapshot): boolean {
   return !record.isAgent && record.delegate === undefined && record.fusion === undefined && record.attestationPath === undefined;
 }
