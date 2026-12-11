@@ -2840,7 +2840,7 @@ export class BackgroundTaskRegistry {
   private async settleGoneTask(task: BgTask, rebooted: boolean, ownerPid: number | undefined): Promise<BgTask> {
     const exitCode = await readExitStatus(task);
     task.survivedFrom = undefined;
-    task.endTime = (await lastOutputAt(task)) ?? this.now();
+    task.endTime = (await endedAt(task)) ?? this.now();
     applyExitStatus(
       task,
       exitCode,
@@ -4529,13 +4529,22 @@ function applyExitStatus(task: BgTask, status: ExitStatus | undefined, interrupt
   task.error = status === undefined ? interruptedError : `Interrupted: stopped by ${status.signal} (a restart, or the system stopped it)`;
 }
 
-/** When a task last wrote output (epoch ms): the nearest a record can say to when it stopped. */
-async function lastOutputAt(task: Pick<BgTask, 'outputAbsPath'>): Promise<number | undefined> {
+async function mtimeOf(path: string): Promise<number | undefined> {
   try {
-    return (await stat(task.outputAbsPath)).mtimeMs;
+    return (await stat(path)).mtimeMs;
   } catch {
     return undefined;
   }
+}
+
+/**
+ * When a gone task stopped (epoch ms): its exit-status file is written as its shell exits, so it says
+ * exactly; without one, its last output is the nearest a record can say (a quiet task's output file is
+ * as old as its start, so this end is a floor).
+ */
+async function endedAt(task: Pick<BgTask, 'cwd' | 'exitCodePath' | 'outputAbsPath'>): Promise<number | undefined> {
+  const exitWritten = task.exitCodePath === undefined ? undefined : await mtimeOf(join(task.cwd, task.exitCodePath));
+  return exitWritten ?? (await mtimeOf(task.outputAbsPath));
 }
 
 /** A record written by a version that records its identity; older ones predate takeover notices. */

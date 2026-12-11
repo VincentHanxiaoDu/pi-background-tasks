@@ -2268,7 +2268,7 @@ export class BackgroundTaskRegistry {
     async settleGoneTask(task, rebooted, ownerPid) {
         const exitCode = await readExitStatus(task);
         task.survivedFrom = undefined;
-        task.endTime = (await lastOutputAt(task)) ?? this.now();
+        task.endTime = (await endedAt(task)) ?? this.now();
         applyExitStatus(task, exitCode, rebooted
             ? 'Interrupted: the machine restarted before it finished'
             : `Interrupted: the process that ran it${ownerPid === undefined ? '' : ` (pid ${String(ownerPid)})`} stopped before it finished`);
@@ -3796,14 +3796,22 @@ function applyExitStatus(task, status, interruptedError) {
     task.endReason = 'interrupted';
     task.error = status === undefined ? interruptedError : `Interrupted: stopped by ${status.signal} (a restart, or the system stopped it)`;
 }
-/** When a task last wrote output (epoch ms): the nearest a record can say to when it stopped. */
-async function lastOutputAt(task) {
+async function mtimeOf(path) {
     try {
-        return (await stat(task.outputAbsPath)).mtimeMs;
+        return (await stat(path)).mtimeMs;
     }
     catch {
         return undefined;
     }
+}
+/**
+ * When a gone task stopped (epoch ms): its exit-status file is written as its shell exits, so it says
+ * exactly; without one, its last output is the nearest a record can say (a quiet task's output file is
+ * as old as its start, so this end is a floor).
+ */
+async function endedAt(task) {
+    const exitWritten = task.exitCodePath === undefined ? undefined : await mtimeOf(join(task.cwd, task.exitCodePath));
+    return exitWritten ?? (await mtimeOf(task.outputAbsPath));
 }
 /** A record written by a version that records its identity; older ones predate takeover notices. */
 function writtenWithIdentity(record) {
