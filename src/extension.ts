@@ -22,6 +22,7 @@ import {
   normalizeMaxBytes,
   normalizeTaskName,
   parseBgCommandArgs,
+  shownStatus,
   taskDisplayName,
   truncateChars,
   type BgKillDetails,
@@ -673,28 +674,29 @@ export default async function backgroundTasksExtension(pi: ExtensionAPI): Promis
     }
   }
 
-  pi.registerMessageRenderer<BgTaskSnapshot>(
+  pi.registerMessageRenderer<BgTaskSnapshot & { tasks?: BgTaskSnapshot[] }>(
     'background-task-notification',
     (message, _options, theme) => {
-      const task = message.details;
-      const status = task?.status ?? 'completed';
-      const color: ThemeColor =
-        status === 'completed'
-          ? 'success'
-          : status === 'failed'
-            ? 'error'
-            : status === 'killed'
-              ? 'warning'
-              : 'accent';
-      const id = task?.id ?? 'background task';
-      const name = task ? taskDisplayName(task) : 'Background task';
-      const output = task?.outputPath ? `\n${theme.fg('dim', `Output: ${task.outputPath}`)}` : '';
-      const error = task?.error ? `\n${theme.fg('error', task.error)}` : '';
-      return new Text(
-        `${theme.fg(color, `[bg ${status}]`)} ${theme.fg('accent', name)} ${theme.fg('dim', `(${id})`)}${output}${error}`,
-        0,
-        0,
-      );
+      const details = message.details;
+      // A takeover after a restart announces every task it settled in one notice.
+      const tasks: (BgTaskSnapshot | undefined)[] = details?.tasks !== undefined && details.tasks.length > 0 ? details.tasks : [details];
+      const line = (task: BgTaskSnapshot | undefined): string => {
+        const status = task === undefined ? 'completed' : shownStatus(task);
+        const color: ThemeColor =
+          status === 'completed'
+            ? 'success'
+            : status === 'failed'
+              ? 'error'
+              : status === 'killed' || status === 'interrupted'
+                ? 'warning'
+                : 'accent';
+        const id = task?.id ?? 'background task';
+        const name = task ? taskDisplayName(task) : 'Background task';
+        const output = task?.outputPath ? `\n${theme.fg('dim', `Output: ${task.outputPath}`)}` : '';
+        const error = task?.error ? `\n${theme.fg('error', task.error)}` : '';
+        return `${theme.fg(color, `[bg ${status}]`)} ${theme.fg('accent', name)} ${theme.fg('dim', `(${id})`)}${output}${error}`;
+      };
+      return new Text(tasks.map(line).join('\n'), 0, 0);
     },
   );
 
@@ -733,6 +735,8 @@ export default async function backgroundTasksExtension(pi: ExtensionAPI): Promis
     if (disposed) return;
     // A task whose owner died is still running and still shown; take it over so it stays controllable.
     await registry.adoptSurvivingTasks(nextRegistryCtx);
+    // Tasks already announced, or suppressed as stale legacy records on adoption, are not news to this session.
+    for (const task of registry.allTasks()) if (task.status !== 'running' && task.notified) seenTaskIds.add(task.id);
     if (disposed) return;
     updateUi(ctx);
     hostService.markReady();

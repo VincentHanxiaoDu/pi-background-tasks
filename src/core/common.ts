@@ -250,6 +250,17 @@ export interface BgTaskSnapshot {
   attestationPath?: string | undefined;
   delegate?: DelegateTaskFacts | undefined;
   fusion?: FusionTaskFacts | undefined;
+  /**
+   * Why a terminal task ended other than by itself: `interrupted` means the process that ran it (or the
+   * machine) stopped first, so the task never reported a result. Absent for a task that ended normally.
+   */
+  endReason?: 'interrupted' | undefined;
+  /** Kernel boot id when the task started (Linux), so a later process can tell a reboot from a restart. */
+  hostBootId?: string | undefined;
+  /** When the process that started the task started (epoch ms): a live pid that started later is not that process. */
+  hostStartedAt?: number | undefined;
+  /** Where an ordinary POSIX shell task writes its own exit status, relative to the cwd; read when it outlives its owner. */
+  exitCodePath?: string | undefined;
 }
 
 export interface AttestedPiTaskFiles {
@@ -357,6 +368,10 @@ export interface BgTask extends Omit<BgTaskSnapshot, 'name'> {
    * leader is not claimed (no taskkill /T on this path).
    */
   survivedFrom?: { hostPid: number; childPid: number; processGroupId?: number } | undefined;
+  /** Interval that watches an adopted task's process until it exits on its own. */
+  survivorWatch?: NodeJS.Timeout | undefined;
+  /** Set synchronously when an adopted task starts settling, so a stop and the watcher cannot both settle it. */
+  survivorSettling?: boolean | undefined;
   /** Fresh-registry terminal host delivery state for an imported owner execution. */
   reloadHostDeliveryInFlight?: boolean | undefined;
   reloadHostDeliverySettled?: boolean | undefined;
@@ -1192,9 +1207,18 @@ export function snapshot(task: BgTask): BgTaskSnapshot {
     telemetryUnavailableReason: task.telemetryUnavailableReason,
     shellPolicy: task.shellPolicy,
     attestationPath: task.attestationPath,
+    endReason: task.endReason,
+    hostBootId: task.hostBootId,
+    hostStartedAt: task.hostStartedAt,
+    exitCodePath: task.exitCodePath,
     delegate: task.delegate,
     fusion: task.fusion,
   };
+}
+
+/** A task's state for a reader: one the tool settled after a restart or a stopping signal is interrupted, whatever status it carries. */
+export function shownStatus(task: Pick<BgTaskSnapshot, 'status' | 'endReason'>): string {
+  return task.endReason === 'interrupted' ? 'interrupted' : task.status;
 }
 
 export function formatSnapshotList(tasks: BgTaskSnapshot[], now = Date.now()): string {
@@ -1210,7 +1234,7 @@ export function formatSnapshotList(tasks: BgTaskSnapshot[], now = Date.now()): s
               ? '■'
               : '✗';
       const age = formatDuration((task.endTime ?? now) - task.startTime);
-      const code = task.exitCode !== undefined ? ` exit=${String(task.exitCode)}` : '';
+      const code = task.exitCode !== undefined && task.exitCode !== null ? ` exit=${String(task.exitCode)}` : '';
       const pid = task.pid !== undefined ? ` pid=${String(task.pid)}` : '';
       const error = task.error ? ` error=${truncateChars(task.error, 80)}` : '';
       const telemetry = [
@@ -1222,7 +1246,7 @@ export function formatSnapshotList(tasks: BgTaskSnapshot[], now = Date.now()): s
         .filter(Boolean)
         .join(' ');
       const telemetryText = telemetry ? ` ${telemetry}` : '';
-      return `${statusIcon} ${task.id} ${task.status} ${age}${code}${pid}${telemetryText} — ${truncateChars(taskDisplayName(task), COMMAND_PREVIEW_CHARS)}${error}\n    output: ${task.outputPath}`;
+      return `${statusIcon} ${task.id} ${shownStatus(task)} ${age}${code}${pid}${telemetryText} — ${truncateChars(taskDisplayName(task), COMMAND_PREVIEW_CHARS)}${error}\n    output: ${task.outputPath}`;
     })
     .join('\n');
 }
